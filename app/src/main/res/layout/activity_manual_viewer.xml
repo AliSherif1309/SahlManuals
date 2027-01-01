@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/viewerRoot"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/sahl_bg">
+
+    <LinearLayout
+        android:id="@+id/viewerContent"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical">
+
+        <!-- Compact Sahl App Bar -->
+        <com.google.android.material.appbar.AppBarLayout
+            android:id="@+id/viewerAppBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@color/reader_bar"
+            app:elevation="2dp">
+
+            <com.google.android.material.appbar.MaterialToolbar
+                android:id="@+id/viewerToolbar"
+                android:layout_width="match_parent"
+                android:layout_height="?attr/actionBarSize"
+                android:background="@color/reader_bar"
+                app:menu="@menu/menu_viewer"
+                app:navigationIcon="@drawable/ic_back"
+                app:navigationIconTint="@color/sahl_on_accent"
+                app:titleTextAppearance="@style/TextAppearance.Material3.TitleMedium"
+                app:titleTextColor="@color/sahl_on_accent" />
+
+            <!-- Inline Find in Page Bar -->
+            <LinearLayout
+                android:id="@+id/findBar"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@color/sahl_card"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="4dp"
+                android:visibility="gone">
+
+                <EditText
+                    android:id="@+id/findEditText"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_weight="1"
+                    android:background="@null"
+                    android:hint="@string/find_hint"
+                    android:imeOptions="actionSearch"
+                    android:inputType="text"
+                    android:maxLines="1"
+                    android:paddingHorizontal="8dp"
+                    android:textColor="@color/sahl_text"
+                    android:textColorHint="@color/sahl_sub"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:id="@+id/findCountText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="6dp"
+                    android:text="@string/find_count_zero"
+                    android:textColor="@color/sahl_sub"
+                    android:textSize="12sp" />
+
+                <ImageButton
+                    android:id="@+id/findPrevButton"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/action_prev_match"
+                    android:src="@drawable/ic_arrow_up"
+                    app:tint="@color/sahl_text" />
+
+                <ImageButton
+                    android:id="@+id/findNextButton"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/action_next_match"
+                    android:src="@drawable/ic_arrow_down"
+                    app:tint="@color/sahl_text" />
+
+                <ImageButton
+                    android:id="@+id/findCloseButton"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/action_close"
+                    android:src="@drawable/ic_close"
+                    app:tint="@color/sahl_text" />
+            </LinearLayout>
+
+            <com.google.android.material.progressindicator.LinearProgressIndicator
+                android:id="@+id/pageProgress"
+                android:layout_width="match_parent"
+                android:layout_height="3dp"
+                android:max="100"
+                android:visibility="gone"
+                app:indicatorColor="@color/sahl_gold"
+                app:trackColor="#33FFFFFF" />
+        </com.google.android.material.appbar.AppBarLayout>
+
+        <WebView
+            android:id="@+id/manualWebView"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+    </LinearLayout>
+
+    <!-- Floating pill button to exit Fullscreen Reading -->
+    <com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
+        android:id="@+id/exitFullscreenFab"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_margin="16dp"
+        android:alpha="0.94"
+        android:text="@string/action_exit_fullscreen"
+        android:textColor="@color/sahl_on_accent"
+        android:visibility="gone"
+        app:backgroundTint="@color/sahl_emerald"
+        app:icon="@drawable/ic_fullscreen_exit"
+        app:iconTint="@color/sahl_on_accent" />
+
+    <!-- Container for fullscreen HTML5 video playback -->
+    <FrameLayout
+        android:id="@+id/fullscreenVideoContainer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:visibility="gone" />
+
+</FrameLayout>

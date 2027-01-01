@@ -1,0 +1,1 @@
+# SahlManuals ProGuard rules

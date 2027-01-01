@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Sahl Manuals · سهل للأدلة">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#072A22" />
+      <stop offset="55%" stop-color="#0B5D4B" />
+      <stop offset="100%" stop-color="#136E56" />
+    </linearGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F7D36A" />
+      <stop offset="50%" stop-color="#D4AF37" />
+      <stop offset="100%" stop-color="#B88922" />
+    </linearGradient>
+    <radialGradient id="glow" cx="18%" cy="40%" r="45%">
+      <stop offset="0%" stop-color="#1E8A70" stop-opacity="0.35" />
+      <stop offset="100%" stop-color="#072A22" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <rect width="1200" height="320" rx="28" fill="url(#bg)" />
+  <rect width="1200" height="320" rx="28" fill="url(#glow)" />
+  <rect x="14" y="14" width="1172" height="292" rx="22" fill="none" stroke="url(#gold)" stroke-width="2" stroke-opacity="0.55" />
+
+  <!-- Decorative geometric rosette on the right -->
+  <g transform="translate(1030, 160)" opacity="0.16">
+    <rect x="-86" y="-86" width="172" height="172" rx="24" fill="none" stroke="#F7D36A" stroke-width="2.5" />
+    <rect x="-86" y="-86" width="172" height="172" rx="24" fill="none" stroke="#F7D36A" stroke-width="2.5" transform="rotate(45)" />
+    <circle r="54" fill="none" stroke="#F7D36A" stroke-width="2" />
+    <circle r="24" fill="none" stroke="#F7D36A" stroke-width="2" />
+  </g>
+
+  <!-- Signature Sahl Gold Seal + Open Manual Icon -->
+  <g transform="translate(76, 86)">
+    <rect x="0" y="0" width="148" height="148" rx="34" fill="#07382C" stroke="url(#gold)" stroke-width="3.5" />
+    <circle cx="74" cy="0" r="4.5" fill="#F7D36A" />
+    <!-- Open manual book -->
+    <path d="M36,46 h28 c4,0 7.5,2 9.5,5 v51 c-2,-2 -5,-3.2 -8.5,-3.2 h-29 c-3.5,0 -6,-2.5 -6,-6 v-40.8 c0,-3.5 2.5,-6 6,-6z" fill="#FFF8E7" />
+    <path d="M112,46 h-28 c-4,0 -7.5,2 -9.5,5 v51 c2,-2 5,-3.2 8.5,-3.2 h29 c3.5,0 6,-2.5 6,-6 v-40.8 c0,-3.5 -2.5,-6 -6,-6z" fill="#FFF8E7" />
+    <rect x="72.2" y="50" width="3.6" height="51" fill="#D4AF37" />
+    <g fill="#F5C84C">
+      <rect x="38" y="60" width="23" height="4.2" rx="2" />
+      <rect x="38" y="71" width="19" height="4.2" rx="2" />
+      <rect x="38" y="82" width="23" height="4.2" rx="2" />
+      <rect x="87" y="60" width="23" height="4.2" rx="2" />
+      <rect x="87" y="71" width="17" height="4.2" rx="2" />
+      <rect x="87" y="82" width="23" height="4.2" rx="2" />
+      <circle cx="74" cy="109" r="5.5" />
+    </g>
+    <circle cx="74" cy="109" r="2.2" fill="#07382C" />
+  </g>
+
+  <!-- Family pill -->
+  <rect x="262" y="68" width="198" height="32" rx="16" fill="#D4AF37" fill-opacity="0.18" stroke="#F7D36A" stroke-width="1" stroke-opacity="0.7" />
+  <text x="361" y="89" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" letter-spacing="1.6" fill="#F7D36A">SAHL APPS FAMILY</text>
+
+  <!-- Title -->
+  <text x="262" y="164" font-family="Segoe UI, Tahoma, Arial, sans-serif" font-size="56" font-weight="700" fill="#FFFFFF">Sahl Manuals · سهل للأدلة</text>
+
+  <!-- Subtitle -->
+  <text x="262" y="218" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="400" fill="#DDEAE5">Calm, offline HTML5 service manual &amp; Servicing Center viewer in Arabic and English.</text>
+</svg>

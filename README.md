@@ -32,7 +32,19 @@
 2. Copy or sync your manual `.zip` archives into any folder on your phone (e.g., `Download/Manuals` or a Syncthing folder).
 3. Open **Sahl Manuals** and tap **Select Manuals Folder** (or use **Add ZIP** to add individual archives).
 4. **Auto-Detection**: Drop raw zipped manuals directly — the app automatically detects `ServicingCenter-html/SC-*.htm`, `.mcwebhelp` stems, `Default.htm`, `Index.html`, and `*_Parts_Library.htm`.
-5. **Optional Packing**: For rich metadata (title, version, vendor, machine, category) and faster/smaller archives with WebP images and stored MP4s, pack manuals with `tools/pack_manuals.py`.
+5. **Optional Packing**: For rich metadata (title, version, vendor, machine, category) and faster/smaller archives with WebP images and stored MP4s, pack manuals with `tools/pack_manuals.py` or drag-and-drop `tools/Pack_Manual.bat`.
+
+---
+
+## Packing Any New Service Center
+
+- **Drag & Drop (Windows)**: Drag any Service Center folder or raw manufacturer `.zip` file directly onto `tools/Pack_Manual.bat` (or double-click it and paste the path). It automatically unwraps single-folder ZIP wrappers, detects the entry HTML, converts large PNGs to WebP (preserving exact paths), stores MP4s/PDFs for instant streaming, skips `.pvz` / `.mclog` clutter, writes `manual_manifest.json`, and verifies the output ZIP without modifying your source files.
+- **Command Line**:
+  ```bash
+  python tools/pack_manuals.py "path/to/new-servicing-center-folder"
+  python tools/pack_manuals.py "path/to/raw-manual.zip" --out-dir "D:\Manuals_Phone"
+  python tools/pack_manuals.py "path/to/manual" --title "Custom Title" --vendor Grifols --version v1.15.0
+  ```
 
 ---
 

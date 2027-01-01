@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
 """
 Fast, parallelized packer for HTML5 Servicing Centers and MadCap Flare manuals.
-Packs 14 manuals from D:\\02_Machine Technical Toolkits into single .zip files
-in D:\\Manuals_Phone\\ with PNG->WebP optimization (preserving exact paths),
-ZIP_STORED for media/already-compressed files, ZIP_DEFLATED for text/web assets,
-and a root manual_manifest.json.
 
-Source files are strictly read-only and never modified.
+Modes:
+  1) Preset mode (no positional inputs):
+     Packs the 14 preset manuals from D:\\02_Machine Technical Toolkits into
+     D:\\Manuals_Phone\\ with PNG->WebP optimization, ZIP_STORED for media,
+     ZIP_DEFLATED for text/web assets, and a root manual_manifest.json.
+  2) Generic mode (1 or more folder or .zip inputs):
+     python pack_manuals.py <folder_or_zip> [<folder_or_zip> ...]
+     Auto-detects entry HTML, unwraps single top-level wrapper folders in raw
+     .zip files, infers vendor/version/category/title (or uses CLI overrides),
+     runs the exact same PNG->WebP + ZIP_STORED/DEFLATED optimization pipeline,
+     and verifies the packed ZIP without modifying any source files.
+
+Source files and input .zip archives are strictly read-only and never modified.
 """
 
 from __future__ import annotations
@@ -17,7 +25,7 @@ from datetime import datetime, timezone
 import io
 import json
 import os
-import sys
+import re
 import time
 import zipfile
 from typing import Any
@@ -188,10 +196,28 @@ SKIP_EXTENSIONS = {
     ".mclog",
 }
 
+KNOWN_VENDORS = [
+    ("grifols", "Grifols"),
+    ("hologic", "Hologic"),
+    ("diasorin", "DiaSorin"),
+    ("biomerieux", "bioMérieux"),
+    ("biomérieux", "bioMérieux"),
+    ("inpeco", "Inpeco"),
+]
+
 PNG_MIN_BYTES = 8 * 1024  # 8 KB
 WEBP_QUALITY = 82
 WEBP_METHOD = 4
 WEBP_MIN_SAVINGS = 0.15  # >= 15% smaller
+
+SC_ENTRY_RE = re.compile(r"(^|.*/)servicingcenter-html/sc-[^/]+\.html?$", re.IGNORECASE)
+MCWEBHELP_TITLE_RE = re.compile(r'\bTitle\s*=\s*"([^"]+)"', re.IGNORECASE)
+VERSION_PATTERNS = [
+    re.compile(r"(?<![A-Za-z0-9])(v\d+(?:\.\d+)+)(?![A-Za-z0-9])", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9])(Rev\.?\s*\d+)(?![A-Za-z0-9])", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9])(AW-\d+(?:_\d+)*)(?![A-Za-z0-9])", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9])(\d+\.\d+(?:\.\d+)?)(?![A-Za-z0-9])"),
+]
 
 
 def win_long_path(path: str) -> str:
@@ -203,29 +229,13 @@ def win_long_path(path: str) -> str:
     return abs_path
 
 
-def strip_long_prefix(path: str) -> str:
-    if path.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + path[8:]
-    if path.startswith("\\\\?\\"):
-        return path[4:]
-    return path
-
-
-def convert_png_to_webp(task: tuple[str, str, int]) -> tuple[str, str, int, bytes | None]:
-    """
-    Worker function: converts a PNG file to WebP if >= 15% smaller.
-    Returns (abs_long_path, rel_posix_path, orig_size, webp_bytes_or_none).
-    """
-    abs_long_path, rel_posix_path, orig_size = task
+def _encode_png_bytes_to_webp(orig_bytes: bytes) -> bytes | None:
+    if len(orig_bytes) < PNG_MIN_BYTES:
+        return None
     try:
-        with open(abs_long_path, "rb") as f:
-            orig_bytes = f.read()
-        if len(orig_bytes) < PNG_MIN_BYTES:
-            return (abs_long_path, rel_posix_path, len(orig_bytes), None)
-
         with Image.open(io.BytesIO(orig_bytes)) as img:
             if getattr(img, "is_animated", False):
-                return (abs_long_path, rel_posix_path, len(orig_bytes), None)
+                return None
 
             if img.mode == "P":
                 img = img.convert("RGBA" if "transparency" in img.info else "RGB")
@@ -242,15 +252,32 @@ def convert_png_to_webp(task: tuple[str, str, int]) -> tuple[str, str, int, byte
             webp_bytes = out.getvalue()
 
         if len(webp_bytes) <= len(orig_bytes) * (1.0 - WEBP_MIN_SAVINGS):
-            return (abs_long_path, rel_posix_path, len(orig_bytes), webp_bytes)
-        return (abs_long_path, rel_posix_path, len(orig_bytes), None)
+            return webp_bytes
+        return None
+    except Exception:
+        return None
+
+
+def convert_png_to_webp(task: tuple[str, str, int]) -> tuple[str, str, int, bytes | None]:
+    """Worker: converts a PNG file on disk to WebP if >= 15% smaller."""
+    abs_long_path, rel_posix_path, orig_size = task
+    try:
+        with open(abs_long_path, "rb") as f:
+            orig_bytes = f.read()
+        return (abs_long_path, rel_posix_path, len(orig_bytes), _encode_png_bytes_to_webp(orig_bytes))
     except Exception:
         return (abs_long_path, rel_posix_path, orig_size, None)
 
 
+def convert_png_bytes_to_webp(task: tuple[str, str, bytes]) -> tuple[str, str, int, bytes | None]:
+    """Worker: converts PNG bytes (from an input ZIP) to WebP if >= 15% smaller."""
+    orig_arcname, rel_posix_path, orig_bytes = task
+    return (orig_arcname, rel_posix_path, len(orig_bytes), _encode_png_bytes_to_webp(orig_bytes))
+
+
 def should_skip(filename: str) -> tuple[bool, bool]:
     """Returns (skip, is_pvz)."""
-    lower = filename.lower()
+    lower = os.path.basename(filename.replace("\\", "/")).lower()
     if lower in SKIP_FILENAMES:
         return (True, False)
     _, ext = os.path.splitext(lower)
@@ -259,6 +286,198 @@ def should_skip(filename: str) -> tuple[bool, bool]:
     if ext in SKIP_EXTENSIONS:
         return (True, False)
     return (False, False)
+
+
+def compress_type_for(rel_posix_path: str) -> int:
+    _, ext = os.path.splitext(rel_posix_path.lower())
+    if ext in STORED_EXTENSIONS:
+        return zipfile.ZIP_STORED
+    return zipfile.ZIP_DEFLATED
+
+
+def detect_common_wrapper_prefix(rel_paths: list[str]) -> str:
+    """
+    If every non-empty file path shares one single top-level directory
+    (e.g. 'eflexis-1.15.0/ServicingCenter-html/...'), return 'eflexis-1.15.0/'.
+    Otherwise return ''.
+    """
+    if not rel_paths:
+        return ""
+    first_parts: set[str] = set()
+    for p in rel_paths:
+        norm = p.replace("\\", "/").lstrip("/")
+        if "/" not in norm:
+            # At least one file sits directly at root -> no single wrapper folder
+            return ""
+        first_parts.add(norm.split("/", 1)[0])
+        if len(first_parts) > 1:
+            return ""
+    only = next(iter(first_parts))
+    return f"{only}/"
+
+
+def detect_entry_point(
+    rel_paths: list[str],
+    existing_manifest: dict[str, Any] | None = None,
+) -> str:
+    """
+    Auto-detects the HTML entry point matching ManualCatalogScanner.kt:
+      1) Existing manual_manifest.json 'entry' (if present in archive)
+      2) Shallowest (^|.*/)servicingcenter-html/sc-[^/]+\\.html?$ (excluding Search.htm)
+      3) Matching .htm/.html next to any *.mcwebhelp file (shallowest first)
+      4) Shallowest Default.htm / Default.html / Index.html / index.htm / *_Parts_Library.htm
+      5) Shallowest .htm / .html
+    """
+    by_lower: dict[str, str] = {p.replace("\\", "/").lstrip("/").lower(): p.replace("\\", "/").lstrip("/") for p in rel_paths}
+
+    # 1) Existing manifest entry
+    if existing_manifest:
+        m_entry = str(existing_manifest.get("entry") or "").replace("\\", "/").lstrip("/").strip()
+        if m_entry and m_entry.lower() in by_lower:
+            return by_lower[m_entry.lower()]
+
+    # 2) ServicingCenter-html/SC-*.htm(l) (excluding Search.htm)
+    sc_matches = [
+        orig for lower, orig in by_lower.items()
+        if SC_ENTRY_RE.match(lower) and not lower.endswith("/search.htm") and not lower.endswith("/search.html")
+    ]
+    if sc_matches:
+        return min(sc_matches, key=lambda p: (p.count("/"), len(p)))
+
+    # 3) Matching .htm/.html next to *.mcwebhelp
+    mc_matches: list[str] = []
+    for lower in by_lower:
+        if lower.endswith(".mcwebhelp"):
+            stem = lower[: -len(".mcwebhelp")]
+            if f"{stem}.html" in by_lower:
+                mc_matches.append(by_lower[f"{stem}.html"])
+            elif f"{stem}.htm" in by_lower:
+                mc_matches.append(by_lower[f"{stem}.htm"])
+    if mc_matches:
+        return min(mc_matches, key=lambda p: (p.count("/"), len(p)))
+
+    # 4) Default.htm / Index.html / *_Parts_Library.htm
+    fallback_names = {"default.htm", "default.html", "index.html", "index.htm"}
+    fallbacks: list[str] = []
+    for lower, orig in by_lower.items():
+        fname = lower.rsplit("/", 1)[-1]
+        if fname in fallback_names or fname.endswith("_parts_library.htm") or fname.endswith("_parts_library.html"):
+            fallbacks.append(orig)
+    if fallbacks:
+        def _rank(p: str) -> tuple[int, int, int]:
+            fname = p.lower().rsplit("/", 1)[-1]
+            pri = 0 if fname in ("default.htm", "default.html") else (1 if fname in ("index.html", "index.htm") else 2)
+            return (p.count("/"), pri, len(p))
+        return min(fallbacks, key=_rank)
+
+    # 5) Any shallowest .htm / .html
+    any_html = [orig for lower, orig in by_lower.items() if lower.endswith(".htm") or lower.endswith(".html")]
+    if any_html:
+        return min(any_html, key=lambda p: (p.count("/"), len(p)))
+
+    raise ValueError("No HTML entry point found inside the manual folder or ZIP archive.")
+
+
+def extract_mcwebhelp_title(read_bytes_fn, rel_paths: list[str]) -> str:
+    mc_files = [p for p in rel_paths if p.lower().endswith(".mcwebhelp")]
+    mc_files.sort(key=lambda p: (p.count("/"), len(p)))
+    for p in mc_files[:3]:
+        try:
+            text = read_bytes_fn(p)[:8192].decode("utf-8", errors="ignore")
+            m = MCWEBHELP_TITLE_RE.search(text)
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+        except Exception:
+            continue
+    return ""
+
+
+def clean_basename(raw_path: str) -> str:
+    base = os.path.basename(os.path.abspath(raw_path))
+    if base.lower().endswith(".zip"):
+        base = base[:-4]
+    return base.strip()
+
+
+def sanitize_filename(name: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*]+', "_", name.strip())
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._")
+    return cleaned or "Manual"
+
+
+def infer_metadata(
+    input_path: str,
+    rel_paths: list[str],
+    existing_manifest: dict[str, Any] | None,
+    mcwebhelp_title: str,
+    overrides: dict[str, str | None],
+) -> dict[str, str]:
+    base = clean_basename(input_path)
+    full_lower = os.path.abspath(input_path).lower()
+    base_lower = base.lower()
+    entry_lower = " ".join(p.lower() for p in rel_paths[:50])
+
+    def _pick(key: str, default: str = "") -> str:
+        ov = overrides.get(key)
+        if ov is not None and ov.strip():
+            return ov.strip()
+        if existing_manifest and str(existing_manifest.get(key) or "").strip():
+            return str(existing_manifest[key]).strip()
+        return default
+
+    # Title
+    pretty_base = re.sub(r"[_-]+", " ", base).strip()
+    title = _pick("title", mcwebhelp_title or pretty_base or "Untitled Manual")
+
+    # Vendor
+    inferred_vendor = ""
+    for needle, label in KNOWN_VENDORS:
+        if needle in full_lower or needle in entry_lower:
+            inferred_vendor = label
+            break
+    vendor = _pick("vendor", inferred_vendor)
+
+    # Version
+    inferred_version = ""
+    for pat in VERSION_PATTERNS:
+        m = pat.search(base)
+        if m:
+            inferred_version = m.group(1).strip()
+            break
+    version = _pick("version", inferred_version)
+
+    # Category
+    if "servicing center" in base_lower or "servicing-center" in base_lower or any(
+        "servicingcenter-html/" in p.lower() for p in rel_paths
+    ):
+        inferred_cat = "Servicing Center"
+    elif "tsg" in base_lower or "troubleshooting" in base_lower:
+        inferred_cat = "TSG"
+    elif "parts library" in base_lower or "parts_library" in base_lower:
+        inferred_cat = "Parts Library"
+    elif "service manual" in base_lower or "service_manual" in base_lower or "_sm_" in base_lower:
+        inferred_cat = "Service Manual"
+    else:
+        inferred_cat = "Manual"
+    category = _pick("category", inferred_cat)
+
+    # Machine (best-effort from SC-MACHINE-... or basename prefix)
+    inferred_machine = ""
+    for p in rel_paths:
+        m = re.search(r"servicingcenter-html/sc-([a-z0-9]+)-", p, re.IGNORECASE)
+        if m:
+            inferred_machine = m.group(1).title()
+            break
+    machine = _pick("machine", inferred_machine)
+
+    return {
+        "title": title,
+        "vendor": vendor,
+        "machine": machine,
+        "version": version,
+        "category": category,
+    }
 
 
 def collect_files(src_dir: str) -> tuple[list[tuple[str, str, int]], list[tuple[str, str, int]], int]:
@@ -301,38 +520,96 @@ def collect_files(src_dir: str) -> tuple[list[tuple[str, str, int]], list[tuple[
     return other_files, png_candidates, skipped_pvz_count
 
 
-def compress_type_for(rel_posix_path: str) -> int:
-    _, ext = os.path.splitext(rel_posix_path.lower())
-    if ext in STORED_EXTENSIONS:
-        return zipfile.ZIP_STORED
-    return zipfile.ZIP_DEFLATED
+def resolve_output_zip_path(input_path: str, out_dir: str, explicit_zip_name: str | None = None) -> str:
+    os.makedirs(out_dir, exist_ok=True)
+    if explicit_zip_name:
+        return os.path.join(out_dir, explicit_zip_name)
+
+    stem = sanitize_filename(clean_basename(input_path))
+    candidate = os.path.join(out_dir, f"{stem}.zip")
+    if os.path.isfile(input_path) and os.path.normcase(os.path.abspath(input_path)) == os.path.normcase(os.path.abspath(candidate)):
+        candidate = os.path.join(out_dir, f"{stem}_phone.zip")
+    return candidate
 
 
-def pack_manual(
-    spec: dict[str, str],
-    out_dir: str,
+def _write_manifest(
+    zf: zipfile.ZipFile,
+    manual_id: str,
+    meta: dict[str, str],
+    entry: str,
+    source_bytes: int,
+    packed_files: int,
+    webp_converted_count: int,
+    skipped_pvz_count: int,
+) -> None:
+    manifest = {
+        "id": manual_id,
+        "title": meta["title"],
+        "version": meta["version"],
+        "vendor": meta["vendor"],
+        "machine": meta["machine"],
+        "category": meta["category"],
+        "entry": entry,
+        "packed_at": datetime.now(timezone.utc).isoformat(),
+        "source_bytes": source_bytes,
+        "packed_files": packed_files,
+        "webp_converted_count": webp_converted_count,
+        "skipped_pvz_count": skipped_pvz_count,
+    }
+    manifest_bytes = json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8")
+    zf.writestr("manual_manifest.json", manifest_bytes, compress_type=zipfile.ZIP_STORED)
+
+
+def pack_directory(
+    src_dir: str,
+    out_zip: str,
     executor: ProcessPoolExecutor,
     max_in_flight: int,
+    overrides: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    src_dir = os.path.join(SOURCE_ROOT, spec["src"])
-    out_zip = os.path.join(out_dir, spec["zip_name"])
+    overrides = overrides or {}
     tmp_zip = out_zip + ".tmp"
-    manual_id = os.path.splitext(spec["zip_name"])[0]
+    zip_name = os.path.basename(out_zip)
+    manual_id = os.path.splitext(zip_name)[0]
 
     other_files, png_candidates, skipped_pvz_count = collect_files(src_dir)
+    all_rel = [r for _, r, _ in other_files] + [r for _, r, _ in png_candidates]
+    disk_by_rel = {r: p for p, r, _ in other_files}
+
+    # Read existing manifest if present
+    existing_manifest: dict[str, Any] | None = None
+    for r in list(disk_by_rel.keys()):
+        if r.lower() == "manual_manifest.json":
+            try:
+                with open(disk_by_rel[r], "rb") as f:
+                    existing_manifest = json.loads(f.read().decode("utf-8"))
+            except Exception:
+                existing_manifest = None
+            other_files = [item for item in other_files if item[1].lower() != "manual_manifest.json"]
+            all_rel = [r for _, r, _ in other_files] + [r for _, r, _ in png_candidates]
+            break
+
+    entry_override = (overrides.get("entry") or "").replace("\\", "/").lstrip("/").strip()
+    entry = entry_override if entry_override else detect_entry_point(all_rel, existing_manifest)
+
+    def _read_disk(rel: str) -> bytes:
+        with open(disk_by_rel[rel], "rb") as f:
+            return f.read()
+
+    mc_title = extract_mcwebhelp_title(_read_disk, [r for r in disk_by_rel if r.lower().endswith(".mcwebhelp")])
+    meta = infer_metadata(src_dir, all_rel, existing_manifest, mc_title, overrides)
 
     source_bytes = 0
     packed_files = 0
     webp_converted_count = 0
 
-    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out_zip)), exist_ok=True)
     if os.path.exists(tmp_zip):
         os.remove(tmp_zip)
 
     try:
         with zipfile.ZipFile(tmp_zip, mode="w", allowZip64=True) as zf:
-            # 1) Write non-PNG (and small PNG) files directly
             for abs_long_path, rel_posix_path, size in other_files:
                 ctype = compress_type_for(rel_posix_path)
                 if ctype == zipfile.ZIP_DEFLATED:
@@ -342,11 +619,9 @@ def pack_manual(
                 source_bytes += size
                 packed_files += 1
 
-            # 2) Convert PNG candidates in parallel with bounded in-flight window
             pending = set()
             it = iter(png_candidates)
             exhausted = False
-
             while True:
                 while not exhausted and len(pending) < max_in_flight:
                     try:
@@ -355,10 +630,8 @@ def pack_manual(
                         exhausted = True
                         break
                     pending.add(executor.submit(convert_png_to_webp, task))
-
                 if not pending:
                     break
-
                 done, pending = wait(pending, return_when=FIRST_COMPLETED)
                 for fut in done:
                     abs_long_path, rel_posix_path, orig_size, webp_bytes = fut.result()
@@ -370,23 +643,7 @@ def pack_manual(
                     source_bytes += orig_size
                     packed_files += 1
 
-            # 3) Write root manifest
-            manifest = {
-                "id": manual_id,
-                "title": spec["title"],
-                "version": spec["version"],
-                "vendor": spec["vendor"],
-                "machine": spec["machine"],
-                "category": spec["category"],
-                "entry": spec["entry"],
-                "packed_at": datetime.now(timezone.utc).isoformat(),
-                "source_bytes": source_bytes,
-                "packed_files": packed_files,
-                "webp_converted_count": webp_converted_count,
-                "skipped_pvz_count": skipped_pvz_count,
-            }
-            manifest_bytes = json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8")
-            zf.writestr("manual_manifest.json", manifest_bytes, compress_type=zipfile.ZIP_STORED)
+            _write_manifest(zf, manual_id, meta, entry, source_bytes, packed_files, webp_converted_count, skipped_pvz_count)
 
         os.replace(tmp_zip, out_zip)
     except Exception:
@@ -402,8 +659,10 @@ def pack_manual(
     savings_pct = ((source_bytes - packed_bytes) / source_bytes * 100.0) if source_bytes > 0 else 0.0
 
     return {
-        "zip_name": spec["zip_name"],
+        "zip_name": zip_name,
         "out_zip": out_zip,
+        "entry": entry,
+        "title": meta["title"],
         "source_bytes": source_bytes,
         "packed_bytes": packed_bytes,
         "savings_pct": savings_pct,
@@ -414,8 +673,169 @@ def pack_manual(
     }
 
 
-def verify_zip(spec: dict[str, str], out_dir: str) -> dict[str, Any]:
+def pack_zip_archive(
+    src_zip: str,
+    out_zip: str,
+    executor: ProcessPoolExecutor,
+    max_in_flight: int,
+    overrides: dict[str, str | None] | None = None,
+) -> dict[str, Any]:
+    """Repacks an existing raw .zip archive cleanly without modifying the source."""
+    t0 = time.perf_counter()
+    overrides = overrides or {}
+    tmp_zip = out_zip + ".tmp"
+    zip_name = os.path.basename(out_zip)
+    manual_id = os.path.splitext(zip_name)[0]
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_zip)), exist_ok=True)
+    if os.path.exists(tmp_zip):
+        os.remove(tmp_zip)
+
+    skipped_pvz_count = 0
+    source_bytes = 0
+    packed_files = 0
+    webp_converted_count = 0
+
+    with zipfile.ZipFile(src_zip, mode="r") as in_zf:
+        raw_file_infos = [info for info in in_zf.infolist() if not info.is_dir()]
+        raw_paths = [info.filename.replace("\\", "/").lstrip("/") for info in raw_file_infos]
+        wrapper_prefix = detect_common_wrapper_prefix(raw_paths)
+
+        other_infos: list[tuple[zipfile.ZipInfo, str]] = []
+        png_infos: list[tuple[zipfile.ZipInfo, str]] = []
+        manifest_info: zipfile.ZipInfo | None = None
+
+        for info in raw_file_infos:
+            rel = info.filename.replace("\\", "/").lstrip("/")
+            if wrapper_prefix and rel.startswith(wrapper_prefix):
+                rel = rel[len(wrapper_prefix):]
+            if not rel:
+                continue
+
+            skip, is_pvz = should_skip(rel)
+            if skip:
+                if is_pvz:
+                    skipped_pvz_count += 1
+                continue
+
+            if rel.lower() == "manual_manifest.json":
+                manifest_info = info
+                continue
+
+            _, ext = os.path.splitext(rel.lower())
+            if ext == ".png" and info.file_size >= PNG_MIN_BYTES:
+                png_infos.append((info, rel))
+            else:
+                other_infos.append((info, rel))
+
+        existing_manifest: dict[str, Any] | None = None
+        if manifest_info is not None:
+            try:
+                existing_manifest = json.loads(in_zf.read(manifest_info).decode("utf-8"))
+            except Exception:
+                existing_manifest = None
+
+        all_rel = [r for _, r in other_infos] + [r for _, r in png_infos]
+        info_by_rel = {r: info for info, r in other_infos}
+
+        entry_override = (overrides.get("entry") or "").replace("\\", "/").lstrip("/").strip()
+        entry = entry_override if entry_override else detect_entry_point(all_rel, existing_manifest)
+
+        mc_title = extract_mcwebhelp_title(
+            lambda rel: in_zf.read(info_by_rel[rel]),
+            [r for r in info_by_rel if r.lower().endswith(".mcwebhelp")],
+        )
+        meta = infer_metadata(src_zip, all_rel, existing_manifest, mc_title, overrides)
+
+        try:
+            with zipfile.ZipFile(tmp_zip, mode="w", allowZip64=True) as out_zf:
+                for info, rel in other_infos:
+                    ctype = compress_type_for(rel)
+                    data = in_zf.read(info)
+                    if ctype == zipfile.ZIP_DEFLATED:
+                        out_zf.writestr(rel, data, compress_type=ctype, compresslevel=6)
+                    else:
+                        out_zf.writestr(rel, data, compress_type=ctype)
+                    source_bytes += len(data)
+                    packed_files += 1
+
+                pending = set()
+                it = iter(png_infos)
+                exhausted = False
+                while True:
+                    while not exhausted and len(pending) < max_in_flight:
+                        try:
+                            info, rel = next(it)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        raw_png = in_zf.read(info)
+                        pending.add(executor.submit(convert_png_bytes_to_webp, (info.filename, rel, raw_png)))
+                    if not pending:
+                        break
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        orig_name, rel, orig_size, webp_bytes = fut.result()
+                        if webp_bytes is not None:
+                            out_zf.writestr(rel, webp_bytes, compress_type=zipfile.ZIP_STORED)
+                            webp_converted_count += 1
+                        else:
+                            out_zf.writestr(rel, in_zf.read(orig_name), compress_type=zipfile.ZIP_STORED)
+                        source_bytes += orig_size
+                        packed_files += 1
+
+                _write_manifest(out_zf, manual_id, meta, entry, source_bytes, packed_files, webp_converted_count, skipped_pvz_count)
+
+            os.replace(tmp_zip, out_zip)
+        except Exception:
+            if os.path.exists(tmp_zip):
+                try:
+                    os.remove(tmp_zip)
+                except OSError:
+                    pass
+            raise
+
+    packed_bytes = os.path.getsize(out_zip)
+    elapsed = time.perf_counter() - t0
+    savings_pct = ((source_bytes - packed_bytes) / source_bytes * 100.0) if source_bytes > 0 else 0.0
+
+    return {
+        "zip_name": zip_name,
+        "out_zip": out_zip,
+        "entry": entry,
+        "title": meta["title"],
+        "wrapper_stripped": wrapper_prefix,
+        "source_bytes": source_bytes,
+        "packed_bytes": packed_bytes,
+        "savings_pct": savings_pct,
+        "packed_files": packed_files,
+        "webp_converted_count": webp_converted_count,
+        "skipped_pvz_count": skipped_pvz_count,
+        "elapsed_s": elapsed,
+    }
+
+
+def pack_manual(
+    spec: dict[str, str],
+    out_dir: str,
+    executor: ProcessPoolExecutor,
+    max_in_flight: int,
+) -> dict[str, Any]:
+    src_dir = os.path.join(SOURCE_ROOT, spec["src"])
     out_zip = os.path.join(out_dir, spec["zip_name"])
+    overrides = {
+        "title": spec["title"],
+        "version": spec["version"],
+        "vendor": spec["vendor"],
+        "machine": spec["machine"],
+        "category": spec["category"],
+        "entry": spec["entry"],
+    }
+    return pack_directory(src_dir, out_zip, executor, max_in_flight, overrides=overrides)
+
+
+def verify_zip_path(out_zip: str, expected_entry: str | None = None) -> dict[str, Any]:
+    zip_name = os.path.basename(out_zip)
     issues: list[str] = []
     webp_checked = 0
     webp_magic_ok = 0
@@ -429,7 +849,7 @@ def verify_zip(spec: dict[str, str], out_dir: str) -> dict[str, Any]:
 
     if not os.path.isfile(out_zip):
         return {
-            "zip_name": spec["zip_name"],
+            "zip_name": zip_name,
             "ok": False,
             "issues": ["ZIP file missing"],
         }
@@ -439,7 +859,6 @@ def verify_zip(spec: dict[str, str], out_dir: str) -> dict[str, Any]:
             infos = zf.infolist()
             lower_map = {info.filename.lower(): info for info in infos}
 
-            # Manifest check
             if "manual_manifest.json" in lower_map:
                 try:
                     manifest_data = json.loads(zf.read(lower_map["manual_manifest.json"]).decode("utf-8"))
@@ -449,12 +868,12 @@ def verify_zip(spec: dict[str, str], out_dir: str) -> dict[str, Any]:
             else:
                 issues.append("Missing manual_manifest.json")
 
-            # Entry check (case-insensitive)
-            entry_lower = spec["entry"].replace("\\", "/").lower()
-            if entry_lower in lower_map:
+            entry_to_check = expected_entry or str(manifest_data.get("entry") or "")
+            entry_lower = entry_to_check.replace("\\", "/").lower()
+            if entry_lower and entry_lower in lower_map:
                 entry_ok = True
             else:
-                issues.append(f"Missing entry HTML: {spec['entry']}")
+                issues.append(f"Missing entry HTML: {entry_to_check}")
 
             png_samples: list[zipfile.ZipInfo] = []
             for info in infos:
@@ -478,7 +897,6 @@ def verify_zip(spec: dict[str, str], out_dir: str) -> dict[str, Any]:
             if not mp4_stored_ok:
                 issues.append("Some .mp4 entries are not ZIP_STORED")
 
-            # Check sample of PNG entries for RIFF....WEBP magic bytes
             for info in png_samples:
                 with zf.open(info, "r") as f:
                     header = f.read(12)
@@ -490,10 +908,11 @@ def verify_zip(spec: dict[str, str], out_dir: str) -> dict[str, Any]:
         issues.append(f"ZipFile error: {exc}")
 
     return {
-        "zip_name": spec["zip_name"],
+        "zip_name": zip_name,
         "ok": len(issues) == 0,
         "manifest_ok": manifest_ok,
         "entry_ok": entry_ok,
+        "entry": manifest_data.get("entry", expected_entry or ""),
         "pvz_count": pvz_count,
         "mp4_count": mp4_count,
         "mp4_stored_ok": mp4_stored_ok,
@@ -508,17 +927,100 @@ def verify_zip(spec: dict[str, str], out_dir: str) -> dict[str, Any]:
     }
 
 
+def verify_zip(spec: dict[str, str], out_dir: str) -> dict[str, Any]:
+    return verify_zip_path(os.path.join(out_dir, spec["zip_name"]), expected_entry=spec["entry"])
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Pack 14 HTML5 manuals into optimized ZIPs.")
-    parser.add_argument("--out-dir", default=DEFAULT_OUT_DIR, help="Output directory for ZIP files.")
+    parser = argparse.ArgumentParser(
+        description="Pack HTML5 Service Centers & MadCap Flare manuals into optimized ZIPs for Sahl Manuals."
+    )
+    parser.add_argument(
+        "inputs",
+        nargs="*",
+        help="Optional folder(s) or raw .zip file(s) to pack. If omitted, packs the 14 preset manuals.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help="Output directory for packed ZIP files (default: D:\\Manuals_Phone if it exists, else input parent dir).",
+    )
+    parser.add_argument("--title", default=None, help="Override manual title in manifest.")
+    parser.add_argument("--vendor", default=None, help="Override vendor name in manifest.")
+    parser.add_argument("--machine", default=None, help="Override machine name in manifest.")
+    parser.add_argument("--version", default=None, help="Override version string in manifest.")
+    parser.add_argument("--category", default=None, help="Override category in manifest.")
+    parser.add_argument("--entry", default=None, help="Override HTML entry point path inside ZIP.")
     parser.add_argument("--workers", type=int, default=min(os.cpu_count() or 4, 8), help="PNG->WebP worker count.")
-    parser.add_argument("--verify-only", action="store_true", help="Only verify existing ZIP files.")
+    parser.add_argument("--verify-only", action="store_true", help="Only verify existing preset ZIP files.")
     args = parser.parse_args()
 
-    out_dir = args.out_dir
     workers = max(1, args.workers)
     max_in_flight = workers * 8
 
+    # Generic mode: 1 or more folder / .zip inputs
+    if args.inputs:
+        overrides = {
+            "title": args.title,
+            "vendor": args.vendor,
+            "machine": args.machine,
+            "version": args.version,
+            "category": args.category,
+            "entry": args.entry,
+        }
+        all_ok = True
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            for idx, raw_input in enumerate(args.inputs, start=1):
+                clean_input = raw_input.strip().strip('"').strip("'")
+                if not os.path.exists(clean_input):
+                    print(f"[{idx}/{len(args.inputs)}] ERROR: Path not found: {clean_input}", flush=True)
+                    all_ok = False
+                    continue
+
+                if args.out_dir:
+                    target_out_dir = args.out_dir
+                elif os.path.isdir(DEFAULT_OUT_DIR):
+                    target_out_dir = DEFAULT_OUT_DIR
+                else:
+                    target_out_dir = os.path.dirname(os.path.abspath(clean_input))
+
+                out_zip = resolve_output_zip_path(clean_input, target_out_dir)
+                print(f"[{idx}/{len(args.inputs)}] Packing {clean_input} -> {out_zip} ...", flush=True)
+
+                try:
+                    if os.path.isdir(clean_input):
+                        res = pack_directory(clean_input, out_zip, executor, max_in_flight, overrides=overrides)
+                    elif os.path.isfile(clean_input) and clean_input.lower().endswith(".zip"):
+                        res = pack_zip_archive(clean_input, out_zip, executor, max_in_flight, overrides=overrides)
+                    else:
+                        print(f"    ERROR: Unsupported input (must be a folder or .zip file): {clean_input}", flush=True)
+                        all_ok = False
+                        continue
+                except Exception as exc:
+                    print(f"    ERROR: Failed to pack {clean_input}: {exc}", flush=True)
+                    all_ok = False
+                    continue
+
+                v = verify_zip_path(out_zip, expected_entry=res["entry"])
+                status = "PASS" if v["ok"] else f"FAIL ({'; '.join(v['issues'])})"
+                if not v["ok"]:
+                    all_ok = False
+
+                src_mb = res["source_bytes"] / (1024 * 1024)
+                pak_mb = res["packed_bytes"] / (1024 * 1024)
+                print(
+                    f"    [{status}] {res['zip_name']} in {res['elapsed_s']:.1f}s\n"
+                    f"      Title:   {res['title']}\n"
+                    f"      Entry:   {res['entry']}\n"
+                    f"      Size:    {src_mb:.2f} MB -> {pak_mb:.2f} MB ({res['savings_pct']:.1f}% saved)\n"
+                    f"      Details: files={res['packed_files']} webp={res['webp_converted_count']} "
+                    f"pvz_skipped={res['skipped_pvz_count']}",
+                    flush=True,
+                )
+        return 0 if all_ok else 1
+
+    # Preset mode: pack all 14 configured manuals
+    out_dir = args.out_dir or DEFAULT_OUT_DIR
     results: list[dict[str, Any]] = []
     if not args.verify_only:
         total_t0 = time.perf_counter()

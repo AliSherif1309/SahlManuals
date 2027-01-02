@@ -2,6 +2,11 @@
 <menu xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
     <item
+        android:id="@+id/action_bookmarks"
+        android:icon="@drawable/ic_star_outline"
+        android:title="@string/action_bookmarks"
+        app:showAsAction="ifRoom" />
+    <item
         android:id="@+id/action_pick_folder"
         android:icon="@drawable/ic_folder"
         android:title="@string/action_pick_folder"

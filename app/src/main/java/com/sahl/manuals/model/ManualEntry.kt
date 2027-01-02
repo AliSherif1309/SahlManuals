@@ -28,6 +28,8 @@ data class ManualItem(
     val fileName: String,
     val fileSizeBytes: Long,
     val lastVisitedRelativePath: String? = null,
+    val isPdf: Boolean = false,
+    val lastModifiedMs: Long = 0L,
 ) {
     fun matchesQuery(query: String): Boolean {
         if (query.isBlank()) return true
@@ -144,6 +146,7 @@ object ManualCatalogScanner {
         fileSizeBytes: Long,
         reader: ZipArchiveReader,
         lastVisitedRelativePath: String? = null,
+        lastModifiedMs: Long = 0L,
     ): ManualItem? {
         val manifestEntry = reader.findEntry(MANIFEST_FILE_NAME)
             ?: reader.listEntries().firstOrNull { entry ->
@@ -191,6 +194,91 @@ object ManualCatalogScanner {
             fileName = fileName,
             fileSizeBytes = fileSizeBytes,
             lastVisitedRelativePath = lastVisitedRelativePath,
+            isPdf = false,
+            lastModifiedMs = lastModifiedMs,
+        )
+    }
+
+    private val KNOWN_VENDORS = listOf(
+        "diasorin" to "DiaSorin",
+        "grifols" to "Grifols",
+        "hologic" to "Hologic",
+        "biomerieux" to "bioMérieux",
+        "biomérieux" to "bioMérieux",
+        "inpeco" to "Inpeco",
+        "roche" to "Roche",
+        "abbott" to "Abbott",
+        "siemens" to "Siemens",
+        "beckman" to "Beckman Coulter",
+        "ortho" to "Ortho",
+        "thermo" to "Thermo Fisher",
+    )
+
+    private val KNOWN_MACHINES = listOf(
+        "dgreadernet" to "DGReaderNet",
+        "dgspin" to "DGSpin",
+        "dgtherm" to "DGTherm",
+        "panther" to "Panther",
+        "eflexis" to "Eflexis",
+        "erytra" to "Erytra",
+        "genesis" to "Genesis",
+        "t5000" to "T5000",
+        "compass" to "Compass",
+        "liaison" to "Liaison",
+        "flexlab" to "FlexLab",
+        "vitek" to "Vitek",
+        "btm" to "BTM",
+    )
+
+    private val VERSION_REGEXES = listOf(
+        Regex("(?<![A-Za-z0-9])(v\\d+(?:\\.\\d+)+)(?![A-Za-z0-9])", RegexOption.IGNORE_CASE),
+        Regex("(?<![A-Za-z0-9])(Rev\\.?\\s*\\d+)(?![A-Za-z0-9])", RegexOption.IGNORE_CASE),
+        Regex("(?<![A-Za-z0-9])(AW-\\d+(?:_\\d+)*)(?![A-Za-z0-9])", RegexOption.IGNORE_CASE),
+    )
+
+    fun buildPdfManualItem(
+        pdfUriString: String,
+        fileName: String,
+        fileSizeBytes: Long,
+        lastModifiedMs: Long = 0L,
+        folderPathHint: String = "",
+        lastVisitedRelativePath: String? = null,
+    ): ManualItem {
+        val haystack = "$folderPathHint/$fileName".lowercase(Locale.ROOT)
+        val vendor = KNOWN_VENDORS.firstOrNull { (needle, _) -> haystack.contains(needle) }?.second.orEmpty()
+        val machine = KNOWN_MACHINES.firstOrNull { (needle, _) -> haystack.contains(needle) }?.second.orEmpty()
+        val category = when {
+            haystack.contains("bulletin") || haystack.contains("tsb") ||
+                haystack.contains("fsn") || haystack.contains("notice") ||
+                haystack.contains("alert") -> "Bulletin"
+            haystack.contains("servicing center") || haystack.contains("service center") -> "Service Center"
+            else -> "PDF Manual"
+        }
+        val version = VERSION_REGEXES.firstNotNullOfOrNull { it.find(fileName)?.groupValues?.getOrNull(1) }.orEmpty()
+        val cleanTitle = fileName
+            .removeSuffix(".pdf")
+            .removeSuffix(".PDF")
+            .replace('_', ' ')
+            .replace('-', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .ifEmpty { "Untitled PDF" }
+        val id = "pdf_" + fileName.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "_").trim('_')
+
+        return ManualItem(
+            id = id,
+            title = cleanTitle,
+            version = version,
+            vendor = vendor,
+            machine = machine,
+            category = category,
+            entryPath = fileName,
+            zipUriString = pdfUriString,
+            fileName = fileName,
+            fileSizeBytes = fileSizeBytes,
+            lastVisitedRelativePath = lastVisitedRelativePath,
+            isPdf = true,
+            lastModifiedMs = lastModifiedMs,
         )
     }
 

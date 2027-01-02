@@ -22,10 +22,13 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 import io
 import json
 import os
 import re
+import sqlite3
+import tempfile
 import time
 import zipfile
 from typing import Any
@@ -195,6 +198,12 @@ SKIP_EXTENSIONS = {
     ".pvz",
     ".mclog",
 }
+
+SEARCH_INDEX_FILENAME = "search_index.sqlite"
+FTS_SCHEMA_VERSION = "1"
+HTML_EXTENSIONS = {".htm", ".html"}
+MAX_INDEX_HTML_BYTES = 5 * 1024 * 1024  # 5 MB safety limit per HTML page
+MAX_INDEX_TEXT_CHARS = 200_000  # keep DB compact on very large single HTML dumps
 
 KNOWN_VENDORS = [
     ("grifols", "Grifols"),
@@ -532,6 +541,229 @@ def resolve_output_zip_path(input_path: str, out_dir: str, explicit_zip_name: st
     return candidate
 
 
+def _decode_html_bytes(raw: bytes) -> str:
+    for enc in ("utf-8", "cp1252", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="ignore")
+
+
+class _HtmlTextExtractor(HTMLParser):
+    """Lightweight stdlib HTML-to-text extractor stripping script/style/nav chrome."""
+
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "nav", "template", "head"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self._in_h1 = False
+        self._in_h2 = False
+        self._title_parts: list[str] = []
+        self._h1_parts: list[str] = []
+        self._h2_parts: list[str] = []
+        self._body_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "title":
+            self._in_title = True
+            return
+        if t in self.SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t == "h1" and not self._h1_parts:
+            self._in_h1 = True
+        elif t == "h2" and not self._h2_parts:
+            self._in_h2 = True
+        if t in ("p", "div", "br", "li", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"):
+            self._body_parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "title":
+            self._in_title = False
+            return
+        if t in self.SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if t == "h1":
+            self._in_h1 = False
+        elif t == "h2":
+            self._in_h2 = False
+        if self._skip_depth == 0 and t in ("p", "div", "li", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"):
+            self._body_parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if not data:
+            return
+        if self._in_title:
+            self._title_parts.append(data)
+            return
+        if self._skip_depth > 0:
+            return
+        if self._in_h1:
+            self._h1_parts.append(data)
+        if self._in_h2:
+            self._h2_parts.append(data)
+        self._body_parts.append(data)
+
+    def result(self, fallback_path: str) -> tuple[str, str]:
+        def _clean(parts: list[str]) -> str:
+            return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+        title = _clean(self._h1_parts) or _clean(self._title_parts) or _clean(self._h2_parts)
+        if not title:
+            base = os.path.basename(fallback_path.replace("\\", "/"))
+            title = re.sub(r"[_-]+", " ", os.path.splitext(base)[0]).strip()
+        content = _clean(self._body_parts)
+        if len(content) > MAX_INDEX_TEXT_CHARS:
+            content = content[:MAX_INDEX_TEXT_CHARS]
+        return title, content
+
+
+def extract_html_title_and_text(raw_bytes: bytes, rel_posix_path: str) -> tuple[str, str]:
+    """Extracts (title, clean_text) from HTML bytes, stripping scripts/styles/nav."""
+    if not raw_bytes or len(raw_bytes) > MAX_INDEX_HTML_BYTES:
+        return "", ""
+    parser = _HtmlTextExtractor()
+    try:
+        parser.feed(_decode_html_bytes(raw_bytes))
+        parser.close()
+    except Exception:
+        pass
+    return parser.result(rel_posix_path)
+
+
+def is_indexable_html(rel_posix_path: str) -> bool:
+    norm = rel_posix_path.replace("\\", "/").lower()
+    _, ext = os.path.splitext(norm)
+    if ext not in HTML_EXTENSIONS:
+        return False
+    fname = norm.rsplit("/", 1)[-1]
+    # Skip generated search/index redirect frames that add noise
+    if fname in ("search.htm", "search.html", "blank.htm", "blank.html"):
+        return False
+    return True
+
+
+def build_fts_index_bytes(html_rows: list[tuple[str, str, str]]) -> tuple[bytes, int]:
+    """
+    Builds a compact self-contained SQLite FTS5 database in a temp file and returns (db_bytes, indexed_count).
+    Schema:
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+      CREATE VIRTUAL TABLE pages USING fts5(path UNINDEXED, title, content, tokenize='unicode61 remove_diacritics 2');
+    """
+    fd, tmp_db_path = tempfile.mkstemp(suffix=".sqlite")
+    os.close(fd)
+    indexed_count = 0
+    try:
+        conn = sqlite3.connect(tmp_db_path)
+        try:
+            conn.execute("PRAGMA page_size = 4096;")
+            conn.execute("PRAGMA journal_mode = DELETE;")
+            conn.execute("PRAGMA synchronous = OFF;")
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);")
+            conn.execute(
+                "CREATE VIRTUAL TABLE pages USING fts5("
+                "path UNINDEXED, title, content, "
+                "tokenize='unicode61 remove_diacritics 2'"
+                ");"
+            )
+            filtered = [
+                (p, t, c) for (p, t, c) in html_rows
+                if c or t
+            ]
+            if filtered:
+                conn.executemany(
+                    "INSERT INTO pages (path, title, content) VALUES (?, ?, ?);",
+                    filtered,
+                )
+            indexed_count = len(filtered)
+            meta_rows = [
+                ("schema_version", FTS_SCHEMA_VERSION),
+                ("page_count", str(indexed_count)),
+                ("built_at", datetime.now(timezone.utc).isoformat()),
+            ]
+            conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?);", meta_rows)
+            conn.commit()
+            conn.execute("VACUUM;")
+        finally:
+            conn.close()
+
+        with open(tmp_db_path, "rb") as f:
+            db_bytes = f.read()
+        return db_bytes, indexed_count
+    finally:
+        if os.path.exists(tmp_db_path):
+            try:
+                os.remove(tmp_db_path)
+            except OSError:
+                pass
+
+
+def reindex_zip(zip_path: str) -> dict[str, Any]:
+    """
+    Safely adds or refreshes `search_index.sqlite` inside an existing packed ZIP archive
+    without re-encoding images or modifying other entries' bytes/compression types.
+    """
+    t0 = time.perf_counter()
+    if not os.path.isfile(zip_path):
+        raise FileNotFoundError(f"ZIP file not found: {zip_path}")
+
+    tmp_zip = zip_path + ".reindex.tmp"
+    if os.path.exists(tmp_zip):
+        os.remove(tmp_zip)
+
+    html_rows: list[tuple[str, str, str]] = []
+    try:
+        with zipfile.ZipFile(zip_path, mode="r") as in_zf:
+            with zipfile.ZipFile(tmp_zip, mode="w", allowZip64=True) as out_zf:
+                for info in in_zf.infolist():
+                    norm_name = info.filename.replace("\\", "/").lstrip("/")
+                    if norm_name.lower() == SEARCH_INDEX_FILENAME:
+                        continue
+                    data = in_zf.read(info)
+                    if not info.is_dir() and is_indexable_html(norm_name):
+                        title, text = extract_html_title_and_text(data, norm_name)
+                        if text:
+                            html_rows.append((info.filename.replace("\\", "/"), title, text))
+
+                    new_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
+                    new_info.compress_type = info.compress_type
+                    new_info.external_attr = info.external_attr
+                    new_info.internal_attr = info.internal_attr
+                    new_info.create_system = info.create_system
+                    if info.compress_type == zipfile.ZIP_DEFLATED:
+                        out_zf.writestr(new_info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+                    else:
+                        out_zf.writestr(new_info, data, compress_type=info.compress_type)
+
+                db_bytes, indexed_count = build_fts_index_bytes(html_rows)
+                out_zf.writestr(SEARCH_INDEX_FILENAME, db_bytes, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+
+        os.replace(tmp_zip, zip_path)
+    except Exception:
+        if os.path.exists(tmp_zip):
+            try:
+                os.remove(tmp_zip)
+            except OSError:
+                pass
+        raise
+
+    return {
+        "zip_name": os.path.basename(zip_path),
+        "zip_path": zip_path,
+        "pages_indexed": indexed_count,
+        "index_bytes": len(db_bytes),
+        "elapsed_s": time.perf_counter() - t0,
+    }
+
+
 def _write_manifest(
     zf: zipfile.ZipFile,
     manual_id: str,
@@ -603,6 +835,7 @@ def pack_directory(
     source_bytes = 0
     packed_files = 0
     webp_converted_count = 0
+    html_rows: list[tuple[str, str, str]] = []
 
     os.makedirs(os.path.dirname(os.path.abspath(out_zip)), exist_ok=True)
     if os.path.exists(tmp_zip):
@@ -611,8 +844,17 @@ def pack_directory(
     try:
         with zipfile.ZipFile(tmp_zip, mode="w", allowZip64=True) as zf:
             for abs_long_path, rel_posix_path, size in other_files:
+                if rel_posix_path.lower() == SEARCH_INDEX_FILENAME:
+                    continue
                 ctype = compress_type_for(rel_posix_path)
-                if ctype == zipfile.ZIP_DEFLATED:
+                if is_indexable_html(rel_posix_path):
+                    with open(abs_long_path, "rb") as f:
+                        raw_html = f.read()
+                    title, text = extract_html_title_and_text(raw_html, rel_posix_path)
+                    if text:
+                        html_rows.append((rel_posix_path, title, text))
+                    zf.writestr(rel_posix_path, raw_html, compress_type=ctype, compresslevel=6)
+                elif ctype == zipfile.ZIP_DEFLATED:
                     zf.write(abs_long_path, arcname=rel_posix_path, compress_type=ctype, compresslevel=6)
                 else:
                     zf.write(abs_long_path, arcname=rel_posix_path, compress_type=ctype)
@@ -643,6 +885,8 @@ def pack_directory(
                     source_bytes += orig_size
                     packed_files += 1
 
+            db_bytes, indexed_count = build_fts_index_bytes(html_rows)
+            zf.writestr(SEARCH_INDEX_FILENAME, db_bytes, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
             _write_manifest(zf, manual_id, meta, entry, source_bytes, packed_files, webp_converted_count, skipped_pvz_count)
 
         os.replace(tmp_zip, out_zip)
@@ -669,6 +913,8 @@ def pack_directory(
         "packed_files": packed_files,
         "webp_converted_count": webp_converted_count,
         "skipped_pvz_count": skipped_pvz_count,
+        "fts_pages_indexed": indexed_count,
+        "fts_index_bytes": len(db_bytes),
         "elapsed_s": elapsed,
     }
 
@@ -721,6 +967,8 @@ def pack_zip_archive(
             if rel.lower() == "manual_manifest.json":
                 manifest_info = info
                 continue
+            if rel.lower() == SEARCH_INDEX_FILENAME:
+                continue
 
             _, ext = os.path.splitext(rel.lower())
             if ext == ".png" and info.file_size >= PNG_MIN_BYTES:
@@ -747,11 +995,16 @@ def pack_zip_archive(
         )
         meta = infer_metadata(src_zip, all_rel, existing_manifest, mc_title, overrides)
 
+        html_rows: list[tuple[str, str, str]] = []
         try:
             with zipfile.ZipFile(tmp_zip, mode="w", allowZip64=True) as out_zf:
                 for info, rel in other_infos:
                     ctype = compress_type_for(rel)
                     data = in_zf.read(info)
+                    if is_indexable_html(rel):
+                        title, text = extract_html_title_and_text(data, rel)
+                        if text:
+                            html_rows.append((rel, title, text))
                     if ctype == zipfile.ZIP_DEFLATED:
                         out_zf.writestr(rel, data, compress_type=ctype, compresslevel=6)
                     else:
@@ -784,6 +1037,8 @@ def pack_zip_archive(
                         source_bytes += orig_size
                         packed_files += 1
 
+                db_bytes, indexed_count = build_fts_index_bytes(html_rows)
+                out_zf.writestr(SEARCH_INDEX_FILENAME, db_bytes, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
                 _write_manifest(out_zf, manual_id, meta, entry, source_bytes, packed_files, webp_converted_count, skipped_pvz_count)
 
             os.replace(tmp_zip, out_zip)
@@ -811,6 +1066,8 @@ def pack_zip_archive(
         "packed_files": packed_files,
         "webp_converted_count": webp_converted_count,
         "skipped_pvz_count": skipped_pvz_count,
+        "fts_pages_indexed": indexed_count,
+        "fts_index_bytes": len(db_bytes),
         "elapsed_s": elapsed,
     }
 
@@ -845,6 +1102,8 @@ def verify_zip_path(out_zip: str, expected_entry: str | None = None) -> dict[str
     pvz_count = 0
     manifest_ok = False
     entry_ok = False
+    fts_index_ok = False
+    fts_pages = 0
     manifest_data: dict[str, Any] = {}
 
     if not os.path.isfile(out_zip):
@@ -867,6 +1126,27 @@ def verify_zip_path(out_zip: str, expected_entry: str | None = None) -> dict[str
                     issues.append(f"Invalid manifest JSON: {exc}")
             else:
                 issues.append("Missing manual_manifest.json")
+
+            if SEARCH_INDEX_FILENAME in lower_map:
+                try:
+                    idx_bytes = zf.read(lower_map[SEARCH_INDEX_FILENAME])
+                    fd, tmp_db = tempfile.mkstemp(suffix=".sqlite")
+                    os.close(fd)
+                    try:
+                        with open(tmp_db, "wb") as f:
+                            f.write(idx_bytes)
+                        conn = sqlite3.connect(tmp_db)
+                        try:
+                            row = conn.execute("SELECT COUNT(*) FROM pages").fetchone()
+                            fts_pages = int(row[0]) if row else 0
+                            fts_index_ok = True
+                        finally:
+                            conn.close()
+                    finally:
+                        if os.path.exists(tmp_db):
+                            os.remove(tmp_db)
+                except Exception as exc:
+                    issues.append(f"Invalid {SEARCH_INDEX_FILENAME}: {exc}")
 
             entry_to_check = expected_entry or str(manifest_data.get("entry") or "")
             entry_lower = entry_to_check.replace("\\", "/").lower()
@@ -912,6 +1192,8 @@ def verify_zip_path(out_zip: str, expected_entry: str | None = None) -> dict[str
         "ok": len(issues) == 0,
         "manifest_ok": manifest_ok,
         "entry_ok": entry_ok,
+        "fts_index_ok": fts_index_ok,
+        "fts_pages": fts_pages,
         "entry": manifest_data.get("entry", expected_entry or ""),
         "pvz_count": pvz_count,
         "mp4_count": mp4_count,
@@ -953,10 +1235,44 @@ def main() -> int:
     parser.add_argument("--entry", default=None, help="Override HTML entry point path inside ZIP.")
     parser.add_argument("--workers", type=int, default=min(os.cpu_count() or 4, 8), help="PNG->WebP worker count.")
     parser.add_argument("--verify-only", action="store_true", help="Only verify existing preset ZIP files.")
+    parser.add_argument(
+        "--reindex-zip",
+        nargs="+",
+        metavar="ZIP",
+        help="Add/refresh search_index.sqlite inside existing packed ZIP(s) without re-converting images.",
+    )
+    parser.add_argument(
+        "--add-index-only",
+        action="store_true",
+        help="Add/refresh search_index.sqlite on positional ZIP input(s) without re-converting images.",
+    )
     args = parser.parse_args()
 
     workers = max(1, args.workers)
     max_in_flight = workers * 8
+
+    # Reindex-only mode: rapidly add/refresh search_index.sqlite in already-packed ZIPs
+    reindex_targets = args.reindex_zip or (args.inputs if args.add_index_only else None)
+    if reindex_targets:
+        all_ok = True
+        for idx, raw_path in enumerate(reindex_targets, start=1):
+            clean_path = raw_path.strip().strip('"').strip("'")
+            if not os.path.isfile(clean_path) or not clean_path.lower().endswith(".zip"):
+                print(f"[{idx}/{len(reindex_targets)}] ERROR: Not a ZIP file: {clean_path}", flush=True)
+                all_ok = False
+                continue
+            try:
+                res = reindex_zip(clean_path)
+                idx_kb = res["index_bytes"] / 1024.0
+                print(
+                    f"[{idx}/{len(reindex_targets)}] Indexed {res['zip_name']} in {res['elapsed_s']:.1f}s "
+                    f"(pages={res['pages_indexed']}, index={idx_kb:.1f} KB)",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[{idx}/{len(reindex_targets)}] ERROR: Failed to reindex {clean_path}: {exc}", flush=True)
+                all_ok = False
+        return 0 if all_ok else 1
 
     # Generic mode: 1 or more folder / .zip inputs
     if args.inputs:

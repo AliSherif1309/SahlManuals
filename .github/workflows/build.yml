@@ -51,11 +51,32 @@ jobs:
           KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
         run: gradle assembleRelease --no-daemon
 
+      - name: Resolve release version
+        id: version
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION_NAME=$(grep -m1 -E '^\s*versionName\s*=' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$VERSION_NAME" ]; then
+            echo "::error::Failed to parse versionName from app/build.gradle.kts"
+            exit 1
+          fi
+          BASE_VERSION="v${VERSION_NAME}"
+          VERSION="$BASE_VERSION"
+          if gh release view "$VERSION" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/${VERSION}" >/dev/null 2>&1; then
+            VERSION="${BASE_VERSION}-r${{ github.run_number }}"
+          fi
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${VERSION}"
+
       - name: Package APK & SHA-256 checksums
         if: github.event_name != 'pull_request'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p out
-          VERSION="v1.0.${{ github.run_number }}"
           cp app/build/outputs/apk/release/app-release.apk "out/SahlManuals-${VERSION}.apk"
           cp app/build/outputs/apk/release/app-release.apk "out/SahlManuals.apk"
           (cd out && sha256sum "SahlManuals-${VERSION}.apk" "SahlManuals.apk" > SHA256SUMS.txt)
@@ -76,8 +97,8 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="v1.0.${{ github.run_number }}"
           NOTES=$(printf "Sahl Manuals %s\n\n### SHA-256 Checksums\n\`\`\`\n%s\n\`\`\`" "$VERSION" "$(cat out/SHA256SUMS.txt)")
           gh release create "$VERSION" \
             "out/SahlManuals-${VERSION}.apk" \

@@ -29,6 +29,7 @@
             android:background="@drawable/bg_icon_tile">
 
             <ImageView
+                android:id="@+id/itemIcon"
                 android:layout_width="24dp"
                 android:layout_height="24dp"
                 android:layout_gravity="center"

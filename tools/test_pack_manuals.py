@@ -7,6 +7,8 @@ from concurrent.futures import ProcessPoolExecutor
 import io
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -130,6 +132,115 @@ class TestGenericPackManuals(unittest.TestCase):
                 self.assertEqual(manifest["title"], "Widget Service Guide")
                 self.assertEqual(manifest["vendor"], "Hologic")
                 self.assertEqual(manifest["entry"], "MAN-999.html")
+                self.assertIn(pm.SEARCH_INDEX_FILENAME, names)
+
+    def _query_zip_index(self, zip_path: str, match_expr: str) -> list[tuple[str, str, str]]:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            db_bytes = zf.read(pm.SEARCH_INDEX_FILENAME)
+        with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as tf:
+            tf.write(db_bytes)
+            db_path = tf.name
+        try:
+            conn = sqlite3.connect(db_path)
+            try:
+                meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+                self.assertEqual(meta.get("schema_version"), pm.FTS_SCHEMA_VERSION)
+                return conn.execute(
+                    "SELECT path, title, snippet(pages, 2, '[', ']', '...', 12) "
+                    "FROM pages WHERE pages MATCH ? ORDER BY bm25(pages)",
+                    (match_expr,),
+                ).fetchall()
+            finally:
+                conn.close()
+        finally:
+            if os.path.exists(db_path):
+                os.remove(db_path)
+
+    def test_fts5_index_strips_boilerplate_and_finds_error_codes_and_parts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = os.path.join(tmp, "Grifols_Panther_TSG_Test")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(os.path.join(src_dir, "Content"), exist_ok=True)
+
+            with open(os.path.join(src_dir, "Default.htm"), "w", encoding="utf-8") as f:
+                f.write("<html><head><title>Panther Home</title></head><body><h1>Home</h1><p>Welcome.</p></body></html>")
+
+            with open(os.path.join(src_dir, "Content", "Error_E402.htm"), "w", encoding="utf-8") as f:
+                f.write(
+                    "<html><head><title>Fallback Title</title>"
+                    "<style>.hidden{color:red;css_secret_token:1;}</style>"
+                    "<script>var js_secret_token = 123;</script></head>"
+                    "<body><nav>nav_boilerplate_token</nav>"
+                    "<h1>Fluidics Pump Fault E-402</h1>"
+                    "<p>Check pressure sensor and replace manifold assembly P/N 90123-AB if leaking.</p>"
+                    "</body></html>"
+                )
+
+            with open(os.path.join(src_dir, "Content", "Search.htm"), "w", encoding="utf-8") as f:
+                f.write("<html><body>search_frame_should_be_skipped</body></html>")
+
+            out_zip = pm.resolve_output_zip_path(src_dir, out_dir)
+            with ProcessPoolExecutor(max_workers=2) as ex:
+                res = pm.pack_directory(src_dir, out_zip, ex, max_in_flight=4)
+
+            self.assertGreaterEqual(res["fts_pages_indexed"], 2)
+            self.assertGreater(res["fts_index_bytes"], 0)
+
+            v = pm.verify_zip_path(out_zip)
+            self.assertTrue(v["ok"], f"Verification failed: {v['issues']}")
+            self.assertTrue(v["fts_index_ok"])
+            self.assertEqual(v["fts_pages"], res["fts_pages_indexed"])
+
+            # Error code search (quoted for FTS5 hyphen safety)
+            hits_err = self._query_zip_index(out_zip, '"E-402"')
+            self.assertEqual(len(hits_err), 1)
+            self.assertEqual(hits_err[0][0], "Content/Error_E402.htm")
+            self.assertEqual(hits_err[0][1], "Fluidics Pump Fault E-402")
+            self.assertIn("E-402", hits_err[0][2])
+
+            # Part number search
+            hits_part = self._query_zip_index(out_zip, '"90123-AB"')
+            self.assertEqual(len(hits_part), 1)
+            self.assertEqual(hits_part[0][0], "Content/Error_E402.htm")
+
+            # Boilerplate stripped
+            self.assertEqual(self._query_zip_index(out_zip, "js_secret_token"), [])
+            self.assertEqual(self._query_zip_index(out_zip, "css_secret_token"), [])
+            self.assertEqual(self._query_zip_index(out_zip, "nav_boilerplate_token"), [])
+            self.assertEqual(self._query_zip_index(out_zip, "search_frame_should_be_skipped"), [])
+
+    def test_reindex_zip_cli_upgrades_existing_zip_preserving_media(self) -> None:
+        raw_png = _make_compressible_png_bytes(width=120, height=100)
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = os.path.join(tmp, "Legacy_Manual.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr(
+                    "Default.htm",
+                    "<html><head><title>Legacy Troubleshooting</title></head>"
+                    "<body><h1>Alarm E-775</h1><p>Inspect optical valve P/N 55001-C.</p></body></html>",
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
+                zf.writestr("images/valve.png", raw_png, compress_type=zipfile.ZIP_STORED)
+                zf.writestr("manual_manifest.json", json.dumps({"title": "Legacy Manual", "entry": "Default.htm"}))
+
+            script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pack_manuals.py")
+            proc = subprocess.run(
+                [sys.executable, script_path, "--reindex-zip", zip_path],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                self.assertIn(pm.SEARCH_INDEX_FILENAME, zf.namelist())
+                png_info = zf.getinfo("images/valve.png")
+                self.assertEqual(png_info.compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(zf.read("images/valve.png"), raw_png)
+
+            hits = self._query_zip_index(zip_path, '"E-775"')
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0][0], "Default.htm")
 
 
 if __name__ == "__main__":

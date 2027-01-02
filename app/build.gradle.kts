@@ -15,8 +15,8 @@ android {
         applicationId = "com.sahl.manuals"
         minSdk = 26
         targetSdk = 35
-        versionCode = 100 + runNumber
-        versionName = "1.0.$runNumber"
+        versionCode = 200 + runNumber
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

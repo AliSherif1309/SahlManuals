@@ -2,6 +2,8 @@ package com.sahl.manuals.ui
 
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -14,6 +16,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -26,7 +30,10 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.updatePadding
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.snackbar.Snackbar
 import com.sahl.manuals.R
+import com.sahl.manuals.data.ManualBookmark
 import com.sahl.manuals.data.ManualPrefs
 import com.sahl.manuals.databinding.ActivityManualViewerBinding
 import com.sahl.manuals.server.LocalManualServer
@@ -46,6 +53,7 @@ class ManualViewerActivity : AppCompatActivity() {
     private lateinit var zipUriString: String
     private lateinit var entryPath: String
     private var resumePath: String? = null
+    private var pendingFindQuery: String? = null
 
     private var serverPort: Int = -1
     private var homeUrl: String = ""
@@ -68,6 +76,7 @@ class ManualViewerActivity : AppCompatActivity() {
         zipUriString = intent.getStringExtra(EXTRA_ZIP_URI) ?: ""
         entryPath = intent.getStringExtra(EXTRA_ENTRY_PATH) ?: ""
         resumePath = intent.getStringExtra(EXTRA_RESUME_PATH)
+        pendingFindQuery = intent.getStringExtra(EXTRA_INITIAL_FIND_QUERY)?.takeIf { it.isNotBlank() }
 
         if (zipUriString.isBlank() || entryPath.isBlank()) {
             Toast.makeText(this, R.string.error_open_manual, Toast.LENGTH_LONG).show()
@@ -123,6 +132,14 @@ class ManualViewerActivity : AppCompatActivity() {
         }
         binding.viewerToolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
+                R.id.action_bookmark -> {
+                    handleBookmarkClick()
+                    true
+                }
+                R.id.action_copy_citation -> {
+                    copyFsrCitation()
+                    true
+                }
                 R.id.action_home -> {
                     if (homeUrl.isNotBlank()) {
                         binding.manualWebView.loadUrl(homeUrl)
@@ -266,6 +283,24 @@ class ManualViewerActivity : AppCompatActivity() {
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 return handleTargetUrl(request.url.toString())
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                super.onPageFinished(view, url)
+                updateBookmarkIcon()
+                val query = pendingFindQuery
+                if (!query.isNullOrBlank()) {
+                    pendingFindQuery = null
+                    binding.findBar.visibility = View.VISIBLE
+                    binding.findEditText.setText(query)
+                    binding.findEditText.setSelection(query.length)
+                    binding.manualWebView.findAllAsync(query)
+                }
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                updateBookmarkIcon()
             }
         }
 
@@ -505,16 +540,107 @@ class ManualViewerActivity : AppCompatActivity() {
         binding.manualWebView.onResume()
     }
 
-    private fun saveCurrentRelativeUrl() {
-        if (serverPort <= 0) return
-        val currentUrl = binding.manualWebView.url ?: return
+    private fun currentRelativePath(): String? {
+        if (serverPort <= 0) return null
+        val currentUrl = binding.manualWebView.url ?: return null
         val expectedPrefix = "http://127.0.0.1:$serverPort/m/${LocalManualServer.encodePathSegment(manualId)}/"
         if (currentUrl.startsWith(expectedPrefix)) {
-            val rel = currentUrl.substring(expectedPrefix.length)
-            if (rel.isNotBlank()) {
-                prefs.setLastVisitedPath(manualId, rel)
-            }
+            return currentUrl.substring(expectedPrefix.length).takeIf { it.isNotBlank() }
         }
+        return null
+    }
+
+    private fun currentPageTitle(): String {
+        val raw = binding.manualWebView.title?.trim().orEmpty()
+        return if (raw.isNotBlank() && !raw.startsWith("http://127.0.0.1")) {
+            raw
+        } else {
+            currentRelativePath()?.substringAfterLast('/')?.substringBeforeLast('.')?.replace('_', ' ')
+                ?: manualTitle
+        }
+    }
+
+    private fun updateBookmarkIcon() {
+        val item = binding.viewerToolbar.menu.findItem(R.id.action_bookmark) ?: return
+        val rel = currentRelativePath() ?: resumePath ?: entryPath
+        val bookmarked = prefs.isBookmarked(manualId, rel)
+        item.setIcon(if (bookmarked) R.drawable.ic_star_filled else R.drawable.ic_star_outline)
+        item.setTitle(if (bookmarked) R.string.action_bookmark_remove else R.string.action_bookmark)
+    }
+
+    private fun handleBookmarkClick() {
+        val rel = currentRelativePath() ?: resumePath ?: entryPath
+        val existing = prefs.getBookmark(manualId, rel)
+        if (existing != null) {
+            showBookmarkNoteDialog(existing)
+        } else {
+            val created = ManualBookmark(
+                manualId = manualId,
+                manualTitle = manualTitle,
+                zipUriString = zipUriString,
+                entryPath = entryPath,
+                pagePath = rel,
+                pageTitle = currentPageTitle(),
+            )
+            prefs.saveBookmark(created)
+            updateBookmarkIcon()
+            Snackbar.make(binding.viewerRoot, R.string.bookmark_added, Snackbar.LENGTH_LONG)
+                .setAction(R.string.bookmark_add_note) {
+                    showBookmarkNoteDialog(created)
+                }
+                .show()
+        }
+    }
+
+    private fun showBookmarkNoteDialog(bookmark: ManualBookmark) {
+        val noteInput = EditText(this).apply {
+            hint = getString(R.string.bookmark_note_hint)
+            setText(bookmark.note)
+            setSelection(text.length)
+            setSingleLine(false)
+            maxLines = 4
+        }
+        val container = FrameLayout(this).apply {
+            val padH = (20 * resources.displayMetrics.density).toInt()
+            val padV = (8 * resources.displayMetrics.density).toInt()
+            setPadding(padH, padV, padH, 0)
+            addView(noteInput)
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.bookmark_dialog_title)
+            .setMessage("${bookmark.pageTitle}\n${bookmark.pagePath}")
+            .setView(container)
+            .setPositiveButton(R.string.bookmark_save) { _, _ ->
+                prefs.saveBookmark(
+                    bookmark.copy(
+                        note = noteInput.text?.toString()?.trim().orEmpty(),
+                        pageTitle = bookmark.pageTitle.ifBlank { currentPageTitle() },
+                    )
+                )
+                updateBookmarkIcon()
+                Toast.makeText(this, R.string.bookmark_updated, Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton(R.string.bookmark_delete) { _, _ ->
+                prefs.removeBookmark(bookmark.manualId, bookmark.pagePath)
+                updateBookmarkIcon()
+                Toast.makeText(this, R.string.bookmark_removed, Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton(R.string.bookmark_cancel, null)
+            .show()
+    }
+
+    private fun copyFsrCitation() {
+        val rel = currentRelativePath() ?: resumePath ?: entryPath
+        val pageTitle = currentPageTitle()
+        val citation = "$manualTitle — $pageTitle ($rel)"
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        clipboard.setPrimaryClip(ClipData.newPlainText("FSR Citation", citation))
+        Toast.makeText(this, R.string.citation_copied, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun saveCurrentRelativeUrl() {
+        val rel = currentRelativePath() ?: return
+        prefs.setLastVisitedPath(manualId, rel)
     }
 
     override fun onDestroy() {
@@ -531,6 +657,7 @@ class ManualViewerActivity : AppCompatActivity() {
         const val EXTRA_ZIP_URI = "extra_zip_uri"
         const val EXTRA_ENTRY_PATH = "extra_entry_path"
         const val EXTRA_RESUME_PATH = "extra_resume_path"
+        const val EXTRA_INITIAL_FIND_QUERY = "extra_initial_find_query"
 
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"

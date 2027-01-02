@@ -126,6 +126,43 @@ object ManualServerManager {
     }
 
     /**
+     * Copies a standalone PDF from a SAF [Uri] into `cacheDir/pdfs/` for viewing via FileProvider.
+     */
+    @Throws(IOException::class)
+    fun copyStandalonePdfToCache(
+        context: Context,
+        uri: Uri,
+        fileName: String,
+        expectedSizeBytes: Long,
+    ): File {
+        val safeName = fileName
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .ifBlank { "document.pdf" }
+        val hashPrefix = uri.toString().lowercase().hashCode().toUInt().toString(16)
+        val cacheDir = File(context.cacheDir, "pdfs")
+        cacheDir.mkdirs()
+        val destFile = File(cacheDir, "standalone_${hashPrefix}_$safeName")
+
+        if (destFile.exists() && expectedSizeBytes > 0L && destFile.length() == expectedSizeBytes) {
+            return destFile
+        }
+
+        val tmpFile = File(cacheDir, "standalone_${hashPrefix}_${safeName}.tmp")
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IOException("Unable to open PDF stream for $uri")
+        input.use { src ->
+            tmpFile.outputStream().use { dst ->
+                src.copyTo(dst)
+            }
+        }
+        if (!tmpFile.renameTo(destFile)) {
+            tmpFile.copyTo(destFile, overwrite = true)
+            tmpFile.delete()
+        }
+        return destFile
+    }
+
+    /**
      * Deletes cached PDF files older than [maxAgeMs] (default 24 hours).
      */
     fun cleanupOldPdfCache(context: Context, maxAgeMs: Long = 24L * 60L * 60L * 1000L) {

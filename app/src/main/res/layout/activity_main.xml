@@ -85,6 +85,16 @@
                     android:textSize="14sp" />
             </com.google.android.material.textfield.TextInputLayout>
 
+            <com.google.android.material.progressindicator.LinearProgressIndicator
+                android:id="@+id/ftsSearchProgress"
+                android:layout_width="match_parent"
+                android:layout_height="2dp"
+                android:layout_marginTop="6dp"
+                android:indeterminate="true"
+                android:visibility="gone"
+                app:indicatorColor="@color/sahl_emerald"
+                app:trackColor="@color/sahl_surface_alt" />
+
             <HorizontalScrollView
                 android:id="@+id/vendorChipScroll"
                 android:layout_width="match_parent"
